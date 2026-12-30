@@ -6,15 +6,23 @@
 #   hctl exec "hou.node('/obj').createNode('box')"
 #   hctl run script.py
 #   hctl scene
+#   hctl look -f 24 -o view.png
+#   hctl node /obj/geo1
 #   hctl dot /obj/geo1
 #   hctl errors /obj
 #
 # Environment:
-#   HOUDINI_URL  - RPC endpoint (default: http://localhost:9876)
+#   HOUDINI_URL      - RPC endpoint (default: http://localhost:9876)
+#   HOUDINI_TIMEOUT  - seconds to wait for a command to finish (default: 600)
 
 URL="${HOUDINI_URL:-http://localhost:9876}"
+TIMEOUT="${HOUDINI_TIMEOUT:-600}"
 
 die() { echo "hctl: $*" >&2; exit 1; }
+
+case "$TIMEOUT" in
+    *[!0-9]*|0) die "HOUDINI_TIMEOUT must be a whole number of seconds" ;;
+esac
 
 command -v curl >/dev/null 2>&1 || die "'curl' is required but not installed"
 
@@ -23,10 +31,14 @@ NL='
 
 # Send a request. Prints the reply; on a Houdini error prints it to stderr and exits 1.
 request() {
-    out=$(curl -sS -w '\n%{http_code}' "$@")
+    # Houdini answers in time by itself; --max-time is for when it is frozen
+    out=$(curl -sS -w '\n%{http_code}' --max-time $((TIMEOUT + 30)) -H "X-Hctl-Timeout: $TIMEOUT" "$@")
     rc=$?
     if [ $rc -eq 7 ]; then
         die "no Houdini at $URL. Is it open, with the RPC service started (shelf: Start RPC)?"
+    fi
+    if [ $rc -eq 28 ]; then
+        die "Houdini is not answering, it may be frozen or very busy. The command may still run later."
     fi
     [ $rc -eq 0 ] || exit $rc
     code=${out##*"$NL"}
@@ -52,10 +64,35 @@ EOF
     run)
         [ -n "${2:-}" ] || die "usage: hctl run <file.py>"
         [ -r "$2" ] || die "cannot read file: $2"
-        request -X POST "$URL/exec" --data-binary @- < "$2"
+        request -X POST "$URL/exec" -H "X-Hctl-Label: run $(basename "$2")" --data-binary @- < "$2"
         ;;
     scene)
         request "$URL/scene"
+        ;;
+    look)
+        shift
+        frame= camera= output=
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                -f|-c|-o) [ -n "${2:-}" ] || die "look: $1 needs a value" ;;
+                *) die "usage: hctl look [-f frame] [-c camera] [-o file.png]" ;;
+            esac
+            case "$1" in
+                -f) frame=$2 ;;
+                -c) camera=$2 ;;
+                -o) case "$2" in /*) output=$2 ;; *) output=$PWD/$2 ;; esac ;;
+            esac
+            shift 2
+        done
+        set --
+        [ -z "$frame" ] || set -- "$@" --data-urlencode "frame=$frame"
+        [ -z "$camera" ] || set -- "$@" --data-urlencode "camera=$camera"
+        [ -z "$output" ] || set -- "$@" --data-urlencode "output=$output"
+        request -G "$URL/look" "$@"
+        ;;
+    node)
+        [ -n "${2:-}" ] || die "usage: hctl node <path>"
+        request -G "$URL/node" --data-urlencode "path=$2"
         ;;
     dot|errors)
         request -G "$URL/$1" --data-urlencode "path=${2:-/obj}"
@@ -68,18 +105,23 @@ Usage:
   hctl exec <code>    execute Python in Houdini (quote the string, or - for stdin)
   hctl run <file.py>  execute a Python file in Houdini
   hctl scene          show scene info (hip, process, frames, selection)
+  hctl look           save a picture of the viewport and print its path
+       [-f frame] [-c camera] [-o file.png]
+  hctl node <path>    one node: connections, flags, errors, changed parameters
   hctl dot [path]     network as Graphviz DOT graph (default: /obj)
   hctl errors [path]  list node errors (default: /obj)
 
 exec and run print the output and the value of the last line.
 Errors go to stderr with exit code 1.
+Each exec or run is one undo step in Houdini.
 
 Raw curl:
   curl http://localhost:9876/scene
   curl -X POST http://localhost:9876/exec --data-binary "hou.hipFile.path()"
 
 Environment:
-  HOUDINI_URL  RPC endpoint (default: http://localhost:9876)
+  HOUDINI_URL      RPC endpoint (default: http://localhost:9876)
+  HOUDINI_TIMEOUT  seconds to wait for a command to finish (default: 600)
 EOF
         ;;
     *)

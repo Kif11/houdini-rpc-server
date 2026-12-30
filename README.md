@@ -1,6 +1,6 @@
 # Houdini CLI
 
-Control a running Houdini instance from the terminal. No MCP, no Python venv, no JSON parsing. Just curl. Feed SKILL.md to your agent or mess with active Houdini session yourself from command line.
+Control a running Houdini instance from the terminal. No MCP, no Python venv, no JSON parsing. Just curl. Let your agent use it (`hctl help` lists the commands) or mess with active Houdini session yourself from command line.
 
 ## How It Works
 
@@ -17,10 +17,12 @@ hctl.sh ←→ HTTP ←→ RPC Service ←→ Houdini
 cp houdini_rpc.shelf ~/Library/Preferences/houdini/21.0/toolbar/
 ```
 
+In the copy, change `/path/to/houdini-rpc-server` (two places) to the folder of this repo.
+
 ### 2. Add `hctl.sh` to your PATH
 
 ```sh
-ln -s /path/to/houdini-mcp-server/hctl.sh ~/.local/bin/hctl
+ln -s /path/to/houdini-rpc-server/hctl.sh ~/.local/bin/hctl
 ```
 
 ## Usage
@@ -40,6 +42,13 @@ echo "hou.frame()" | hctl exec -
 # Scene info, including which Houdini process answers
 hctl scene
 
+# Save a picture of the viewport, prints the file path
+hctl look
+hctl look -f 24 -c /obj/cam1 -o view.png
+
+# One node: connections, flags, errors, changed parameters, keyframes, code
+hctl node /obj/geo1
+
 # Network as Graphviz DOT graph
 hctl dot /obj/geo1
 hctl dot /obj/geo1 | dot -Tpng -o graph.png
@@ -50,6 +59,11 @@ hctl errors /obj
 
 `exec` and `run` show everything the code prints, then the value of the last line.
 If the code fails, the traceback goes to stderr and `hctl` exits with 1.
+Each `exec` or `run` is one step in Houdini's undo history, named `hctl: ...`.
+
+`look` takes the first visible Scene View (objects or Solaris) and puts your frame and view back afterwards. In Solaris the camera is a prim path, like `/cameras/camera1`.
+
+Commands run one at a time on Houdini's main thread. If Houdini is busy or shows a dialog, `hctl` gives up after 20 seconds and nothing is run.
 
 ### Raw curl
 
@@ -63,6 +77,7 @@ curl http://localhost:9876/errors?path=/obj
 ### Environment
 
 - `HOUDINI_URL` — RPC endpoint (default: `http://localhost:9876`)
+- `HOUDINI_TIMEOUT` — seconds to wait for a command to finish (default: 600). The command itself is not stopped.
 - `HOUDINI_RPC_HEADLESS=1` — let hython sessions start the server too. By default `start()` skips them, so a background render cannot take the port from the open Houdini.
 
 Requests from web pages (with an `Origin` header) are refused.

@@ -7,8 +7,7 @@
 
   <tool name="start_rpc_server" label="Start RPC" icon="PLASMA_App">
     <script scriptType="python"><![CDATA[import sys
-import sys
-sys.path.insert(0, '/Users/kif/dev/houdini-rpc-server')
+sys.path.insert(0, '/path/to/houdini-rpc-server')
 import houdini_rpc_service
 houdini_rpc_service.start()
 ]]></script>
@@ -16,7 +15,7 @@ houdini_rpc_service.start()
 
   <tool name="stop_rpc_server" label="Stop RPC" icon="PLASMA_Stop">
     <script scriptType="python"><![CDATA[import sys
-sys.path.insert(0, '/Users/kif/dev/old/houdini-rpc-server')
+sys.path.insert(0, '/path/to/houdini-rpc-server')
 import houdini_rpc_service
 houdini_rpc_service.stop()
 ]]></script>
