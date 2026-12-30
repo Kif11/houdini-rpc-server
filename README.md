@@ -61,6 +61,8 @@ hctl errors /obj
 If the code fails, the traceback goes to stderr and `hctl` exits with 1.
 Each `exec` or `run` is one step in Houdini's undo history, named `hctl: ...`.
 
+New nodes never cover each other or the nodes that were already there: after each `exec` or `run`, new nodes that overlap are moved to a free place. Older nodes stay where they are, and so do new ones you placed without overlap.
+
 `look` takes the first visible Scene View (objects or Solaris) and puts your frame and view back afterwards. In Solaris the camera is a prim path, like `/cameras/camera1`.
 
 Commands run one at a time on Houdini's main thread. If Houdini is busy or shows a dialog, `hctl` gives up after 20 seconds and nothing is run.

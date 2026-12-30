@@ -187,6 +187,7 @@ In the Houdini app, look brings its window to the front. With -b nothing does.
 exec and run print the output and the value of the last line.
 Errors go to stderr with exit code 1.
 Each exec or run is one undo step in Houdini.
+New nodes that overlap are moved apart; older nodes stay where they are.
 
 Raw curl:
   curl http://localhost:9876/scene

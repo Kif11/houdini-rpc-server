@@ -212,7 +212,7 @@ def run_code(code, label):
         last = None
         if tree.body and isinstance(tree.body[-1], ast.Expr):
             last = ast.Expression(tree.body.pop().value)
-        with _one_undo_step(code, label):
+        with _one_undo_step(code, label), _new_nodes_apart():
             exec(compile(tree, '<hctl>', 'exec'), env)
             if last is not None:
                 result = eval(compile(last, '<hctl>', 'eval'), env)
@@ -232,6 +232,102 @@ def _one_undo_step(code, label):
     if 'performUndo' in code or 'performRedo' in code:
         return contextlib.nullcontext()
     return hou.undos.group(f'hctl: {label}')
+
+
+# --- keep new nodes from overlapping ---
+#
+# createNode puts every node at 0,0. After each exec or run, new nodes that
+# overlap something are moved. Nodes that were there before never move.
+
+NODE_GAP = 0.3  # free space around a node, in network editor units
+
+
+@contextlib.contextmanager
+def _new_nodes_apart():
+    known = _node_ids()
+
+    def scene_changed(event_type):
+        # nodes that come from a file keep their places
+        if event_type in (hou.hipFileEventType.AfterLoad, hou.hipFileEventType.AfterClear,
+                          hou.hipFileEventType.AfterMerge):
+            known.update(_node_ids())
+
+    hou.hipFile.addEventCallback(scene_changed)
+    try:
+        yield
+    finally:  # also after an error: the nodes made before it stay
+        hou.hipFile.removeEventCallback(scene_changed)
+        by_parent = {}
+        for node in _all_nodes():
+            if node.sessionId() not in known:
+                by_parent.setdefault(node.parent(), []).append(node)
+        for parent, nodes in by_parent.items():
+            try:
+                _spread(parent, nodes)
+            except hou.Error as e:  # for example a locked asset
+                print(f'Could not arrange the new nodes in {parent.path()}: {e.instanceMessage()}')
+
+
+def _all_nodes():
+    return hou.root().allSubChildren(recurse_in_locked_nodes=False)
+
+
+def _node_ids():
+    return {node.sessionId() for node in _all_nodes()}
+
+
+def _rect(node, label=False):
+    """left, bottom, right, top; with label also the name to the right of it."""
+    (x, y), (width, height) = node.position(), node.size()
+    if label:
+        width += 0.2 + 0.13 * len(node.name())
+    return x, y, x + width, y + height
+
+
+def _overlap(a, b, gap=0.0):
+    return (a[0] < b[2] + gap and b[0] < a[2] + gap and
+            a[1] < b[3] + gap and b[1] < a[3] + gap)
+
+
+def _any_overlap(nodes):
+    """Compare neighbors from left to right, so big networks stay fast."""
+    active = []
+    for rect in sorted(_rect(n) for n in nodes):
+        active = [other for other in active if other[2] > rect[0]]
+        if any(_overlap(rect, other) for other in active):
+            return True
+        active.append(rect)
+    return False
+
+
+def _spread(parent, new):
+    ids = {n.sessionId() for n in new}
+    old = [n for n in parent.children() if n.sessionId() not in ids]
+    if _any_overlap(new):
+        widest = max(len(n.name()) for n in new)
+        parent.layoutChildren(items=new, horizontal_spacing=0.5 + 0.13 * widest)
+    old_rects = [_rect(n, label=True) for n in old]
+    new_rects = [_rect(n) for n in new]
+    if not any(_overlap(a, b) for a in new_rects for b in old_rects):
+        return
+
+    # move the new nodes together: below the old node they are connected to,
+    # else next to where they are, then to the right until the place is free
+    left, top = min(a[0] for a in new_rects), max(a[3] for a in new_rects)
+    dx = dy = 0.0
+    sources = [i for n in new for i in n.inputs() if i is not None and i.sessionId() not in ids]
+    if sources:
+        source = _rect(min(sources, key=lambda n: n.position()[1]))
+        dx, dy = source[0] - left, source[1] - 3 * NODE_GAP - top
+    new_rects = [_rect(n, label=True) for n in new]
+    while True:
+        moved = [(a[0] + dx, a[1] + dy, a[2] + dx, a[3] + dy) for a in new_rects]
+        steps = [b[2] + NODE_GAP - a[0] for a in moved for b in old_rects if _overlap(a, b, NODE_GAP * 0.99)]
+        if not steps:
+            break
+        dx += max(steps)
+    for node in new:
+        node.move((dx, dy))
 
 
 def scene_info():
