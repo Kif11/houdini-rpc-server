@@ -65,6 +65,22 @@ Each `exec` or `run` is one step in Houdini's undo history, named `hctl: ...`.
 
 Commands run one at a time on Houdini's main thread. If Houdini is busy or shows a dialog, `hctl` gives up after 20 seconds and nothing is run.
 
+### In the background
+
+`-b` talks to a second Houdini without a window (hython). It has its own scene, so the open Houdini is not touched and nothing comes to the front.
+
+```sh
+hctl -b start scene.hip      # or without a file, for an empty scene
+hctl -b exec "hou.node('/obj').createNode('geo')"
+hctl -b look -o view.png
+hctl -b exec "hou.hipFile.save('/path/to/result.hip')"
+hctl -b stop                 # -f drops unsaved changes
+```
+
+There is no viewport here, so `look` renders a Karma preview of up to 10 seconds. Without `-c` it shows everything from a temporary camera. If `/obj` has visible geometry it is used, otherwise `/stage`.
+
+In the Houdini app, `look` brings the Houdini window to the front.
+
 ### Raw curl
 
 ```sh
@@ -78,6 +94,7 @@ curl http://localhost:9876/errors?path=/obj
 
 - `HOUDINI_URL` — RPC endpoint (default: `http://localhost:9876`)
 - `HOUDINI_TIMEOUT` — seconds to wait for a command to finish (default: 600). The command itself is not stopped.
+- `HYTHON` — the hython for `-b start`. Default: the version of the open Houdini, otherwise the current one.
 - `HOUDINI_RPC_HEADLESS=1` — let hython sessions start the server too. By default `start()` skips them, so a background render cannot take the port from the open Houdini.
 
 Requests from web pages (with an `Origin` header) are refused.

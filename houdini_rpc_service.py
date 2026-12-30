@@ -10,6 +10,7 @@ Endpoints:
   GET  /node?path    - one node in full as plain text
   GET  /look         - save a viewport picture, returns its path
                        (optional: frame, camera, output)
+  POST /stop         - end a background session (force=1 drops unsaved changes)
   GET  /dot?path    - network as Graphviz DOT graph
   GET  /errors?path  - node errors as plain text
   GET  /             - this help text
@@ -20,6 +21,7 @@ reply is HTTP 503 and nothing was run; if a command takes too long it is 504.
 
 import ast
 import contextlib
+import math
 import os
 import queue
 import shutil
@@ -169,6 +171,9 @@ class HoudiniHandler(BaseHTTPRequestHandler):
             label = self.headers.get('X-Hctl-Label', '').encode('latin-1').decode('utf-8', 'replace')
             label = _short(label or code)
             self._reply(lambda: run_code(code, label), label)
+        elif path == '/stop':
+            force = parse_qs(parsed.query).get('force') == ['1']
+            self._reply(lambda: quit_background(force), 'stop')
         else:
             self._text(404, f'Not found: {path}')
 
@@ -195,6 +200,8 @@ class HoudiniHandler(BaseHTTPRequestHandler):
 # --- commands, each returns (HTTP status, text) ---
 
 def run_code(code, label):
+    global _code_was_run
+    _code_was_run = True
     old_stdout = sys.stdout
     sys.stdout = captured = StringIO()
     status = 200
@@ -500,11 +507,11 @@ def _ramp(p):
     return f'ramp {_limited(points, MAX_RAMP_KEYS)}'
 
 
-def _save_on_background(picture, output, scheme):
+def _save_on_background(picture, output, scheme=None):
     """Houdini leaves the viewport background transparent, which image viewers
     show as white. Put a solid color behind it, close to the viewport's own."""
     from hutil.Qt import QtGui
-    color = {'Light': '#c8d2dc', 'Grey': '#808080', 'DarkGrey': '#303030'}.get(scheme.name(), '#000000')
+    color = {'Light': '#c8d2dc', 'Grey': '#808080', 'DarkGrey': '#303030'}.get(scheme.name() if scheme else '', '#000000')
     image = QtGui.QImage(picture)
     solid = QtGui.QImage(image.size(), QtGui.QImage.Format_RGB32)
     solid.fill(QtGui.QColor(color))
@@ -525,16 +532,7 @@ def _settle(viewer):
 
 
 def look(frame=None, camera=None, output=None):
-    """Save a picture of the viewport the user sees, then put everything back."""
-    if not _has_ui:
-        return 400, 'look needs the Houdini app, this is hython without a viewport'
-    viewers = [p for p in hou.ui.paneTabs()
-               if p.type() == hou.paneTabType.SceneViewer and p.isCurrentTab()]
-    if not viewers:
-        return 404, 'No visible viewport. Is the Scene View tab behind another tab?'
-    viewer = viewers[0]
-    view = viewer.curViewport()
-
+    """Save a picture of the scene."""
     if not output:
         output = os.path.join(tempfile.gettempdir(), time.strftime('hctl_look_%Y%m%d_%H%M%S.png'))
     if not os.path.splitext(output)[1]:
@@ -543,13 +541,23 @@ def look(frame=None, camera=None, output=None):
         return 400, 'The picture must be a .png or .jpg file'
     if not os.path.isdir(os.path.dirname(output)):
         return 400, f'Folder not found: {os.path.dirname(output)}'
-
-    old_frame = hou.frame()
     try:
-        frame = old_frame if frame is None else float(frame)
+        frame = hou.frame() if frame is None else float(frame)
     except ValueError:
         return 400, f'Not a frame number: {frame}'
+    return (_look_viewport if _has_ui else _look_render)(frame, camera, output)
 
+
+def _look_viewport(frame, camera, output):
+    """Picture of the viewport the user sees, then put everything back."""
+    viewers = [p for p in hou.ui.paneTabs()
+               if p.type() == hou.paneTabType.SceneViewer and p.isCurrentTab()]
+    if not viewers:
+        return 404, 'No visible viewport. Is the Scene View tab behind another tab?'
+    viewer = viewers[0]
+    view = viewer.curViewport()
+
+    old_frame = hou.frame()
     if camera:
         if viewer.isViewingSceneGraph():
             stage = viewer.stage()
@@ -625,6 +633,171 @@ def look(frame=None, camera=None, output=None):
     return 200, '\n'.join(lines)
 
 
+# hython has no viewport, so there look renders with Karma; objects are imported
+# to a temporary stage. The OpenGL ROP is no option: without a window it can
+# show an error box and end the process. Without a camera look uses a temporary
+# one that shows everything.
+
+LOOK_SIZE = 1280  # width of a rendered picture
+
+
+def _look_render(frame, camera, output):
+    old_frame = hou.frame()
+    folder = tempfile.mkdtemp(prefix='hctl_')
+    picture = os.path.join(folder, 'look.png')
+    temporary = []
+    try:
+        with hou.undos.disabler():
+            try:
+                if frame != old_frame:
+                    hou.setFrame(frame)
+                where, problem = _render_stage(camera, picture, temporary)
+            finally:
+                for node in reversed(temporary):
+                    node.destroy()
+                if hou.frame() != old_frame:
+                    hou.setFrame(old_frame)
+        if problem:
+            return problem
+        if not os.path.isfile(picture):
+            return 500, 'Houdini did not render a picture'
+        if not _save_on_background(picture, output):
+            return 500, f'Could not write {output}'
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+    return 200, '\n'.join([output, f'rendered:  {where}',
+                           f'camera:    {camera or "(temporary, shows everything)"}',
+                           f'frame:     {frame:g}'])
+
+
+def _render_stage(camera, picture, temporary):
+    """Returns (what was rendered, error reply or None)."""
+    network = hou.node('/stage')
+    cam_node = hou.node(camera) if camera else None
+    node = None
+    if isinstance(cam_node, hou.ObjNode) or not camera:
+        node = network.createNode('sceneimport', 'hctl_look')
+        temporary.append(node)
+        node.parm('objects').set('*')
+        where = '/obj'
+        if cam_node:
+            camera = cam_node.path()[len('/obj'):]  # objects land at the top of the stage
+    if node is None or not (camera or _stage_box(node.stage())):
+        node = network.displayNode()
+        if node in temporary:
+            node = None
+        where = node.path() if node else '/stage'
+    stage = node.stage() if node else None
+
+    if camera:
+        prim = stage.GetPrimAtPath(camera) if stage and camera.startswith('/') else None
+        if not prim or prim.GetTypeName() != 'Camera':
+            return where, (404, f'Camera not found in {where}: {camera}')
+        width = prim.GetAttribute('horizontalAperture').Get(hou.frame())
+        height = prim.GetAttribute('verticalAperture').Get(hou.frame())
+        size = _size(width / height)
+    else:
+        box = _stage_box(stage) if stage else None
+        if box is None:
+            return where, (404, 'Nothing to show: no visible geometry in /obj or /stage')
+        cam = network.createNode('camera', 'hctl_look_cam')
+        temporary.append(cam)
+        cam.setInput(0, node)
+        cam.parm('primpath').set('/hctl_look')
+        node, camera, size = cam, '/hctl_look', _size(16 / 9)
+        lens = cam.stage().GetPrimAtPath(camera)
+        half_height = lens.GetAttribute('horizontalAperture').Get() * 9 / 16 / 2
+        _aim(cam, box, math.atan(half_height / lens.GetAttribute('focalLength').Get()))
+    rop = network.createNode('usdrender_rop', 'hctl_look_rop')
+    temporary.append(rop)
+    rop.setInput(0, node)
+    rop.parm('override_camera').set(camera)
+    rop.parm('override_res').set('specific')
+    rop.parmTuple('res_user').set(size)
+    rop.parm('outputimage').set(picture)
+    rop.parm('husk_dotimelimit').set(True)  # a quick preview, not a final render
+    rop.parm('husk_timelimit').set(10)
+    try:
+        rop.render(frame_range=(hou.frame(), hou.frame()))
+    except hou.Error as e:
+        return where, (500, f'Render failed: {e.instanceMessage()}')
+    return where, None
+
+
+def _size(aspect):
+    if aspect >= 1:
+        return LOOK_SIZE, max(2, round(LOOK_SIZE / aspect))
+    return max(2, round(LOOK_SIZE * aspect)), LOOK_SIZE
+
+
+def _stage_box(stage):
+    """Bounding box of the visible geometry (not lights), None if there is none."""
+    from pxr import Usd, UsdGeom
+    cache = UsdGeom.BBoxCache(Usd.TimeCode(hou.frame()), [UsdGeom.Tokens.default_, UsdGeom.Tokens.render])
+    total = None
+    for prim in stage.Traverse(Usd.TraverseInstanceProxies()):
+        if not (prim.IsA(UsdGeom.Gprim) or prim.IsA(UsdGeom.PointInstancer)):
+            continue
+        bounds = cache.ComputeWorldBound(prim).ComputeAlignedRange()
+        if bounds.IsEmpty():
+            continue
+        box = hou.BoundingBox(*bounds.GetMin(), *bounds.GetMax())
+        if total is None:
+            total = box
+        else:
+            total.enlargeToContain(box)
+    return total
+
+
+def _aim(cam, box, half_angle):
+    """Place a camera so that it sees the whole box, from the front right and above."""
+    radius = max(box.sizevec().length() / 2, 0.001)
+    distance = radius / math.sin(half_angle) * 1.05
+    center = box.center()
+    position = center + hou.Vector3(0.5, 0.4, 1).normalized() * distance
+    rotate = hou.hmath.buildRotateLookAt(position, center, hou.Vector3(0, 1, 0)).extractRotates()
+    cam.parmTuple('t').set(position)
+    cam.parmTuple('r').set(rotate)
+    cam.parmTuple('clippingRange').set((distance / 100, distance * 10))
+
+
+# --- background session ---
+
+_background = False
+_quit = False
+_code_was_run = False
+
+
+def run_background(port, hip=None):
+    """Serve a hython session until `hctl -b stop`. Jobs run on the main thread."""
+    global _background
+    _background = True
+    if hip:
+        try:
+            hou.hipFile.load(hip, suppress_save_prompt=True)
+        except hou.LoadWarning as e:
+            print(e.instanceMessage())
+    if not start(port, headless=True):
+        sys.exit(1)
+    while not _quit:
+        _run_next_job()
+        time.sleep(0.02)
+    time.sleep(0.5)  # let the last reply go out
+    stop()
+
+
+def quit_background(force):
+    global _quit
+    if not _background:
+        return 400, 'This is not a background session, close Houdini itself'
+    # look also marks the scene as changed, so only care when code was run
+    if _code_was_run and hou.hipFile.hasUnsavedChanges() and not force:
+        return 409, (f'{hou.hipFile.path()} may have unsaved changes. Save with '
+                     'hctl -b exec "hou.hipFile.save()", or drop them with hctl -b stop -f')
+    _quit = True
+    return 200, 'Background Houdini stopped'
+
+
 # --- server ---
 
 _server = None
@@ -636,28 +809,30 @@ def start(port=9876, headless=False):
 
     Background hython sessions are skipped, so they cannot take the port from
     the open Houdini. Use headless=True or HOUDINI_RPC_HEADLESS=1 to allow it.
+    Returns True if the server is running.
     """
     global _server, _has_ui
     if not (headless or hou.isUIAvailable() or os.environ.get('HOUDINI_RPC_HEADLESS') == '1'):
-        return
+        return False
     if _server:
         print(f'RPC Service already running on port {_server.server_port}')
-        return
+        return True
     try:
         server = ThreadingHTTPServer(('localhost', port), HoudiniHandler)
     except OSError as e:
         print(f'RPC Service not started, port {port} is not available: {e}')
-        return
+        return False
     server.daemon_threads = True
 
     _has_ui = hou.isUIAvailable()
     if _has_ui:
         hou.ui.addEventLoopCallback(_run_next_job)
-    else:
+    elif not _background:
         threading.Thread(target=_run_jobs_forever, daemon=True).start()
     threading.Thread(target=server.serve_forever, daemon=True).start()
     _server = server
     print(f'Houdini RPC started on http://localhost:{port}')
+    return True
 
 
 def stop():
@@ -670,11 +845,15 @@ def stop():
     _server = None
     if _has_ui:
         hou.ui.removeEventLoopCallback(_run_next_job)
-    else:
+    elif not _background:
         _jobs.put(None)
     print('Houdini RPC stopped')
 
 
 if __name__ == '__main__':
-    start()
-    print('RPC server running. Keep this Houdini session open.')
+    if len(sys.argv) > 1:  # hython houdini_rpc_service.py <port> [scene.hip]
+        import houdini_rpc_service  # the same module that executed code imports
+        houdini_rpc_service.run_background(int(sys.argv[1]), *sys.argv[2:3])
+    else:
+        start()
+        print('RPC server running. Keep this Houdini session open.')
