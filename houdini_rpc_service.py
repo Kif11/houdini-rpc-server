@@ -5,11 +5,16 @@ This runs in the Houdini GUI's Python environment.
 
 Endpoints:
   POST /exec         - body is raw Python code, returns stdout
+                       and the value of the last line; errors return a traceback (HTTP 500)
   GET  /scene        - scene info as plain text
   GET  /dot?path    - network as Graphviz DOT graph
   GET  /errors?path  - node errors as plain text
   GET  /             - this help text
 """
+
+import ast
+import os
+import traceback
 
 import hou
 from http.server import HTTPServer, BaseHTTPRequestHandler
@@ -25,7 +30,16 @@ class HoudiniHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
 
+    def _from_browser(self):
+        # web pages send an Origin header; do not let them run code in Houdini
+        if self.headers.get('Origin'):
+            self._text(403, 'Requests from web pages are not allowed')
+            return True
+        return False
+
     def do_GET(self):
+        if self._from_browser():
+            return
         parsed = urlparse(self.path)
         path = parsed.path.rstrip('/')
         qs = parse_qs(parsed.query)
@@ -44,6 +58,8 @@ class HoudiniHandler(BaseHTTPRequestHandler):
             self._text(404, f'Not found: {path}')
 
     def do_POST(self):
+        if self._from_browser():
+            return
         parsed = urlparse(self.path)
         path = parsed.path.rstrip('/')
 
@@ -59,25 +75,25 @@ class HoudiniHandler(BaseHTTPRequestHandler):
     def _exec(self, code):
         old_stdout = sys.stdout
         sys.stdout = captured = StringIO()
+        status = 200
         try:
-            env = {"hou": hou}
-            # try eval first (single expressions get a result)
-            try:
-                result = eval(code, env)
-                out = captured.getvalue()
+            env = {"hou": hou, "__name__": "__hctl__"}
+            tree = ast.parse(code, '<hctl>')
+            # like a Python prompt: if the last line is an expression, show its value
+            last = None
+            if tree.body and isinstance(tree.body[-1], ast.Expr):
+                last = ast.Expression(tree.body.pop().value)
+            exec(compile(tree, '<hctl>', 'exec'), env)
+            if last is not None:
+                result = eval(compile(last, '<hctl>', 'eval'), env)
                 if result is not None:
-                    out += str(result)
-                self._text(200, out)
-            except SyntaxError:
-                # multi-line or statements — exec only
-                exec(code, env)
-                self._text(200, captured.getvalue())
-        except Exception as e:
-            import traceback
-            msg = f'{type(e).__name__}: {e}\n{traceback.format_exc()}'
-            self._text(500, msg)
+                    print(result)
+        except BaseException:  # also SystemExit, which would end the server thread
+            status = 500
+            print(traceback.format_exc())
         finally:
             sys.stdout = old_stdout
+        self._text(status, captured.getvalue().rstrip('\n'))
 
     def _scene(self):
         try:
@@ -89,6 +105,7 @@ class HoudiniHandler(BaseHTTPRequestHandler):
 
             lines = [
                 f'hip:       {info} ({saved})',
+                f'process:   {"Houdini" if hou.isUIAvailable() else "hython (no UI)"}, pid {os.getpid()}',
                 f'version:   {hou.applicationVersionString()}',
                 f'frame:     {hou.frame()} / {rng[0]}-{rng[1]}',
                 f'fps:       {hou.fps()}',
@@ -111,23 +128,16 @@ class HoudiniHandler(BaseHTTPRequestHandler):
                 self._text(200, f'digraph "{context_path}" {{}}')
                 return
 
-            lines = [f'digraph "{context_path}" {{']
-            declared = set()
+            def q(name):
+                return '"' + name.replace('"', '\\"') + '"'
 
+            lines = [f'digraph "{context_path}" {{']
             for node in children:
-                nid = node.name()
-                ntype = node.type().name()
+                lines.append(f'  {q(node.name())} [label="{node.name()}\\n{node.type().name()}"];')
+            for node in children:
                 for inp in node.inputs():
                     if inp:
-                        lines.append(f'  {inp.name()} [label="{inp.type().name()}"];')
-                        lines.append(f'  {nid} [label="{ntype}"];')
-                        lines.append(f'  {inp.name()} -> {nid};')
-                        declared.add(inp.name())
-                        declared.add(nid)
-
-            for node in children:
-                if node.name() not in declared:
-                    lines.append(f'  {node.name()} [label="{node.type().name()}"];')
+                        lines.append(f'  {q(inp.name())} -> {q(node.name())};')
 
             lines.append('}')
             self._text(200, '\n'.join(lines))
@@ -209,36 +219,37 @@ class StoppableHTTPServer(HTTPServer):
             pass
 
 
-def _start(port=9876, server_holder=None):
-    server = StoppableHTTPServer(('localhost', port), HoudiniHandler)
-    if server_holder is not None:
-        server_holder['instance'] = server
-    print(f'Houdini RPC started on http://localhost:{port}')
-    server.serve_forever_stoppable()
-    server.server_close()
-
-
 def start_thread(port=9876):
-    server_holder = {}
-    thread = threading.Thread(target=_start, args=(port, server_holder), daemon=True)
-    thread.start()
-    import time
-    time.sleep(0.1)
-    return {'thread': thread, 'server_holder': server_holder, 'port': port}
+    # bind here, not in the thread, so a busy port is reported to the caller
+    server = StoppableHTTPServer(('localhost', port), HoudiniHandler)
 
-def start(port=9876):
-    if hasattr(hou.session, 'rpc_server'):
-        server_info = hou.session.rpc_server
-        if isinstance(server_info, dict):
-            thread = server_info.get('thread')
-            if thread and thread.is_alive():
-                print("RPC Service already running on port 9876")
-            else:
-                hou.session.rpc_server = start_thread(port=9876)
-        else:
-            hou.session.rpc_server = start_thread(port=9876)
-    else:
-        hou.session.rpc_server = start_thread(port=9876)
+    def serve():
+        server.serve_forever_stoppable()
+        server.server_close()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    print(f'Houdini RPC started on http://localhost:{port}')
+    return {'thread': thread, 'server_holder': {'instance': server}, 'port': port}
+
+
+def start(port=9876, headless=False):
+    """Start the server once per session.
+
+    Background hython sessions are skipped, so they cannot take the port from
+    the open Houdini. Use headless=True or HOUDINI_RPC_HEADLESS=1 to allow it.
+    """
+    if not (headless or hou.isUIAvailable() or os.environ.get('HOUDINI_RPC_HEADLESS') == '1'):
+        return
+    info = getattr(hou.session, 'rpc_server', None)
+    if isinstance(info, dict) and info['thread'].is_alive():
+        print(f"RPC Service already running on port {info['port']}")
+        return
+    try:
+        hou.session.rpc_server = start_thread(port)
+    except OSError as e:
+        print(f'RPC Service not started, port {port} is not available: {e}')
+
 
 def _stop(server_info):
     if not isinstance(server_info, dict):

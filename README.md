@@ -33,7 +33,11 @@ hctl exec "hou.hipFile.path()"
 hctl exec "hou.node('/obj').createNode('box')"
 hctl exec "[n.path() for n in hou.selectedNodes()]"
 
-# Scene info
+# Run a Python file, or read code from stdin
+hctl run script.py
+echo "hou.frame()" | hctl exec -
+
+# Scene info, including which Houdini process answers
 hctl scene
 
 # Network as Graphviz DOT graph
@@ -44,11 +48,14 @@ hctl dot /obj/geo1 | dot -Tpng -o graph.png
 hctl errors /obj
 ```
 
+`exec` and `run` show everything the code prints, then the value of the last line.
+If the code fails, the traceback goes to stderr and `hctl` exits with 1.
+
 ### Raw curl
 
 ```sh
 curl http://localhost:9876/scene
-curl -X POST http://localhost:9876/exec -d "hou.hipFile.path()"
+curl -X POST http://localhost:9876/exec --data-binary "hou.hipFile.path()"
 curl http://localhost:9876/dot?path=/obj/geo1
 curl http://localhost:9876/errors?path=/obj
 ```
@@ -56,6 +63,9 @@ curl http://localhost:9876/errors?path=/obj
 ### Environment
 
 - `HOUDINI_URL` — RPC endpoint (default: `http://localhost:9876`)
+- `HOUDINI_RPC_HEADLESS=1` — let hython sessions start the server too. By default `start()` skips them, so a background render cannot take the port from the open Houdini.
+
+Requests from web pages (with an `Origin` header) are refused.
 
 ## Requirements
 
