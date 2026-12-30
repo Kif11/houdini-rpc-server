@@ -7,22 +7,118 @@ Endpoints:
   POST /exec         - body is raw Python code, returns stdout
                        and the value of the last line; errors return a traceback (HTTP 500)
   GET  /scene        - scene info as plain text
+  GET  /node?path    - one node in full as plain text
+  GET  /look         - save a viewport picture, returns its path
+                       (optional: frame, camera, output)
   GET  /dot?path    - network as Graphviz DOT graph
   GET  /errors?path  - node errors as plain text
   GET  /             - this help text
+
+Requests run one at a time on Houdini's main thread. If Houdini is busy the
+reply is HTTP 503 and nothing was run; if a command takes too long it is 504.
 """
 
 import ast
+import contextlib
 import os
+import queue
+import shutil
+import sys
+import tempfile
+import threading
+import time
 import traceback
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from io import StringIO
+from urllib.parse import urlparse, parse_qs
 
 import hou
-from http.server import HTTPServer, BaseHTTPRequestHandler
-from urllib.parse import urlparse, parse_qs
-import sys
-from io import StringIO
-import threading
-import socket
+
+START_TIMEOUT = 20   # seconds to wait for Houdini to pick up a request
+RUN_TIMEOUT = 600    # seconds to wait for it to finish (header X-Hctl-Timeout)
+
+
+# --- running requests on the main thread ---
+#
+# HTTP threads put jobs in a queue, Houdini's event loop takes them out.
+# hdefereval does the same but waits forever when Houdini is busy.
+
+class Job:
+    def __init__(self, func, label):
+        self.func = func
+        self.label = label
+        self.reply = None
+        self.started = None
+        self.done = threading.Event()
+        self._claim = threading.Lock()
+
+    def claim(self):
+        """True for the first caller only: either Houdini runs the job or the
+        waiting request gives up on it, never both."""
+        return self._claim.acquire(blocking=False)
+
+    def run(self):
+        global _current
+        self.started = time.time()
+        _current = self
+        try:
+            self.reply = self.func()
+        except BaseException as e:
+            self.reply = (500, f'{type(e).__name__}: {e}')
+        finally:
+            _current = None
+            self.done.set()
+
+
+_jobs = queue.Queue()
+_current = None  # the job that is running now
+
+
+def _run_next_job():
+    """Event loop callback: runs on the main thread about every 50 ms."""
+    if _current:  # a dialog opened by a job keeps the event loop going
+        return
+    try:
+        job = _jobs.get_nowait()
+    except queue.Empty:
+        return
+    if job and job.claim():
+        job.run()
+
+
+def _run_jobs_forever():
+    """hython has no event loop, so a worker thread runs the jobs."""
+    while True:
+        job = _jobs.get()
+        if job is None:
+            return
+        if job.claim():
+            job.run()
+
+
+def _call(func, label, run_timeout=RUN_TIMEOUT):
+    """Run func in Houdini and return its (status, text)."""
+    job = Job(func, label)
+    _jobs.put(job)
+    start_timeout = min(START_TIMEOUT, run_timeout)
+    if not job.done.wait(start_timeout):
+        if job.claim():
+            current = _current
+            if current:
+                why = f'it is still running "{current.label}" ({time.time() - current.started:.0f} s)'
+            else:
+                why = 'it is probably cooking, rendering or showing a dialog'
+            return 503, f'Houdini is busy: {why}. Nothing was run, try again later.'
+        if not job.done.wait(run_timeout - start_timeout):
+            return 504, (f'No result after {run_timeout:g} s. "{job.label}" is still running in Houdini, '
+                         'or it opened a dialog there. It was not stopped, its output will be lost.')
+    return job.reply
+
+
+def _short(text, size=60):
+    lines = text.strip().splitlines() or ['']
+    text = lines[0]
+    return text if len(lines) == 1 and len(text) <= size else text[:size - 3] + '...'
 
 
 class HoudiniHandler(BaseHTTPRequestHandler):
@@ -42,18 +138,21 @@ class HoudiniHandler(BaseHTTPRequestHandler):
             return
         parsed = urlparse(self.path)
         path = parsed.path.rstrip('/')
-        qs = parse_qs(parsed.query)
+        qs = {k: v[0] for k, v in parse_qs(parsed.query).items()}
+        ctx = qs.get('path', '/obj')
 
-        if path in ('', '/'):
+        if path == '':
             self._text(200, __doc__.strip())
         elif path == '/scene':
-            self._scene()
+            self._reply(scene_info, 'scene')
+        elif path == '/node':
+            self._reply(lambda: node_info(ctx), f'node {ctx}')
+        elif path == '/look':
+            self._reply(lambda: look(qs.get('frame'), qs.get('camera'), qs.get('output')), 'look')
         elif path == '/dot':
-            ctx = qs.get('path', ['/obj'])[0]
-            self._dot(ctx)
+            self._reply(lambda: dot_graph(ctx), f'dot {ctx}')
         elif path == '/errors':
-            ctx = qs.get('path', ['/obj'])[0]
-            self._errors(ctx)
+            self._reply(lambda: node_errors(ctx), f'errors {ctx}')
         else:
             self._text(404, f'Not found: {path}')
 
@@ -66,212 +165,516 @@ class HoudiniHandler(BaseHTTPRequestHandler):
         if path == '/exec':
             length = int(self.headers.get('Content-Length', 0))
             code = self.rfile.read(length).decode('utf-8')
-            self._exec(code)
+            # headers arrive as latin-1, file names can be anything
+            label = self.headers.get('X-Hctl-Label', '').encode('latin-1').decode('utf-8', 'replace')
+            label = _short(label or code)
+            self._reply(lambda: run_code(code, label), label)
         else:
             self._text(404, f'Not found: {path}')
 
-    # --- handlers ---
+    # --- helpers ---
 
-    def _exec(self, code):
-        old_stdout = sys.stdout
-        sys.stdout = captured = StringIO()
-        status = 200
+    def _reply(self, func, label):
         try:
-            env = {"hou": hou, "__name__": "__hctl__"}
-            tree = ast.parse(code, '<hctl>')
-            # like a Python prompt: if the last line is an expression, show its value
-            last = None
-            if tree.body and isinstance(tree.body[-1], ast.Expr):
-                last = ast.Expression(tree.body.pop().value)
+            timeout = float(self.headers.get('X-Hctl-Timeout') or RUN_TIMEOUT)
+        except ValueError:
+            self._text(400, 'The timeout must be a number of seconds')
+            return
+        self._text(*_call(func, label, timeout))
+
+    def _text(self, code, body):
+        try:
+            self.send_response(code)
+            self.send_header('Content-Type', 'text/plain; charset=utf-8')
+            self.end_headers()
+            self.wfile.write(body.encode('utf-8', 'replace'))
+        except ConnectionError:
+            pass  # the caller did not wait for the reply
+
+
+# --- commands, each returns (HTTP status, text) ---
+
+def run_code(code, label):
+    old_stdout = sys.stdout
+    sys.stdout = captured = StringIO()
+    status = 200
+    try:
+        env = {"hou": hou, "__name__": "__hctl__"}
+        tree = ast.parse(code, '<hctl>')
+        # like a Python prompt: if the last line is an expression, show its value
+        last = None
+        if tree.body and isinstance(tree.body[-1], ast.Expr):
+            last = ast.Expression(tree.body.pop().value)
+        with _one_undo_step(code, label):
             exec(compile(tree, '<hctl>', 'exec'), env)
             if last is not None:
                 result = eval(compile(last, '<hctl>', 'eval'), env)
                 if result is not None:
                     print(result)
-        except BaseException:  # also SystemExit, which would end the server thread
-            status = 500
-            print(traceback.format_exc())
-        finally:
-            sys.stdout = old_stdout
-        self._text(status, captured.getvalue().rstrip('\n'))
-
-    def _scene(self):
-        try:
-            info = hou.hipFile.path()
-            saved = 'saved' if not hou.hipFile.hasUnsavedChanges() else 'unsaved'
-            rng = hou.playbar.playbackRange()
-            selected = ', '.join(n.path() for n in hou.selectedNodes()) or '(none)'
-            pwd = hou.pwd().path() if hou.pwd() else '/'
-
-            lines = [
-                f'hip:       {info} ({saved})',
-                f'process:   {"Houdini" if hou.isUIAvailable() else "hython (no UI)"}, pid {os.getpid()}',
-                f'version:   {hou.applicationVersionString()}',
-                f'frame:     {hou.frame()} / {rng[0]}-{rng[1]}',
-                f'fps:       {hou.fps()}',
-                f'context:   {pwd}',
-                f'selected:  {selected}',
-            ]
-            self._text(200, '\n'.join(lines))
-        except Exception as e:
-            self._text(500, str(e))
-
-    def _dot(self, context_path):
-        try:
-            context = hou.node(context_path)
-            if not context:
-                self._text(404, f'Node not found: {context_path}')
-                return
-
-            children = context.children()
-            if not children:
-                self._text(200, f'digraph "{context_path}" {{}}')
-                return
-
-            def q(name):
-                return '"' + name.replace('"', '\\"') + '"'
-
-            lines = [f'digraph "{context_path}" {{']
-            for node in children:
-                lines.append(f'  {q(node.name())} [label="{node.name()}\\n{node.type().name()}"];')
-            for node in children:
-                for inp in node.inputs():
-                    if inp:
-                        lines.append(f'  {q(inp.name())} -> {q(node.name())};')
-
-            lines.append('}')
-            self._text(200, '\n'.join(lines))
-        except Exception as e:
-            self._text(500, str(e))
-
-    def _errors(self, context_path):
-        try:
-            context = hou.node(context_path)
-            if not context:
-                self._text(404, f'Node not found: {context_path}')
-                return
-
-            lines = []
-            total_err = 0
-            total_warn = 0
-
-            def walk(node):
-                nonlocal total_err, total_warn
-                try:
-                    errs = node.errors()
-                    if errs:
-                        total_err += 1
-                        lines.append(f'ERROR  {node.path()} ({node.type().name()})')
-                        for e in errs:
-                            lines.append(f'  {e}')
-                except Exception:
-                    pass
-                try:
-                    warns = node.warnings()
-                    if warns:
-                        total_warn += 1
-                        lines.append(f'WARN   {node.path()} ({node.type().name()})')
-                        for w in warns:
-                            lines.append(f'  {w}')
-                except Exception:
-                    pass
-                try:
-                    for child in node.children():
-                        walk(child)
-                except Exception:
-                    pass
-
-            walk(context)
-
-            if not lines:
-                self._text(200, f'{context_path}: no errors or warnings')
-            else:
-                header = f'{context_path}: {total_err} errors, {total_warn} warnings\n\n'
-                self._text(200, header + '\n'.join(lines))
-        except Exception as e:
-            self._text(500, f'Error: {e}')
-
-    # --- helpers ---
-
-    def _text(self, code, body):
-        self.send_response(code)
-        self.send_header('Content-Type', 'text/plain; charset=utf-8')
-        self.end_headers()
-        self.wfile.write(body.encode('utf-8'))
+    except BaseException:  # also SystemExit, which would end Houdini
+        status = 500
+        print(traceback.format_exc())
+    finally:
+        sys.stdout = old_stdout
+    return status, captured.getvalue().rstrip('\n')
 
 
-class StoppableHTTPServer(HTTPServer):
-    def __init__(self, *args, **kwargs):
-        HTTPServer.__init__(self, *args, **kwargs)
-        self._stop_event = threading.Event()
-
-    def serve_forever_stoppable(self):
-        while not self._stop_event.is_set():
-            self.handle_request()
-
-    def stop(self):
-        self._stop_event.set()
-        try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.connect(self.server_address)
-            sock.close()
-        except Exception:
-            pass
+def _one_undo_step(code, label):
+    # Houdini refuses to undo inside an undo group. A group without changes
+    # leaves no undo step.
+    if 'performUndo' in code or 'performRedo' in code:
+        return contextlib.nullcontext()
+    return hou.undos.group(f'hctl: {label}')
 
 
-def start_thread(port=9876):
-    # bind here, not in the thread, so a busy port is reported to the caller
-    server = StoppableHTTPServer(('localhost', port), HoudiniHandler)
+def scene_info():
+    try:
+        info = hou.hipFile.path()
+        saved = 'saved' if not hou.hipFile.hasUnsavedChanges() else 'unsaved'
+        rng = hou.playbar.playbackRange()
+        selected = ', '.join(n.path() for n in hou.selectedNodes()) or '(none)'
+        pwd = hou.pwd().path() if hou.pwd() else '/'
 
-    def serve():
-        server.serve_forever_stoppable()
-        server.server_close()
+        lines = [
+            f'hip:       {info} ({saved})',
+            f'process:   {"Houdini" if hou.isUIAvailable() else "hython (no UI)"}, pid {os.getpid()}',
+            f'version:   {hou.applicationVersionString()}',
+            f'frame:     {hou.frame()} / {rng[0]}-{rng[1]}',
+            f'fps:       {hou.fps()}',
+            f'context:   {pwd}',
+            f'selected:  {selected}',
+        ]
+        return 200, '\n'.join(lines)
+    except Exception as e:
+        return 500, str(e)
 
-    thread = threading.Thread(target=serve, daemon=True)
-    thread.start()
-    print(f'Houdini RPC started on http://localhost:{port}')
-    return {'thread': thread, 'server_holder': {'instance': server}, 'port': port}
+
+def dot_graph(context_path):
+    try:
+        context = hou.node(context_path)
+        if not context:
+            return 404, f'Node not found: {context_path}'
+
+        children = context.children()
+        if not children:
+            return 200, f'digraph "{context_path}" {{}}'
+
+        def q(name):
+            return '"' + name.replace('"', '\\"') + '"'
+
+        lines = [f'digraph "{context_path}" {{']
+        for node in children:
+            lines.append(f'  {q(node.name())} [label="{node.name()}\\n{node.type().name()}"];')
+        for node in children:
+            for inp in node.inputs():
+                if inp:
+                    lines.append(f'  {q(inp.name())} -> {q(node.name())};')
+
+        lines.append('}')
+        return 200, '\n'.join(lines)
+    except Exception as e:
+        return 500, str(e)
+
+
+def node_errors(context_path):
+    try:
+        context = hou.node(context_path)
+        if not context:
+            return 404, f'Node not found: {context_path}'
+
+        lines = []
+        total_err = 0
+        total_warn = 0
+
+        def walk(node):
+            nonlocal total_err, total_warn
+            try:
+                errs = node.errors()
+                if errs:
+                    total_err += 1
+                    lines.append(f'ERROR  {node.path()} ({node.type().name()})')
+                    for e in errs:
+                        lines.append(f'  {e}')
+            except Exception:
+                pass
+            try:
+                warns = node.warnings()
+                if warns:
+                    total_warn += 1
+                    lines.append(f'WARN   {node.path()} ({node.type().name()})')
+                    for w in warns:
+                        lines.append(f'  {w}')
+            except Exception:
+                pass
+            try:
+                for child in node.children():
+                    walk(child)
+            except Exception:
+                pass
+
+        walk(context)
+
+        if not lines:
+            return 200, f'{context_path}: no errors or warnings'
+        else:
+            header = f'{context_path}: {total_err} errors, {total_warn} warnings\n\n'
+            return 200, header + '\n'.join(lines)
+    except Exception as e:
+        return 500, f'Error: {e}'
+
+
+MAX_KEYS = 40        # keyframes shown per parameter
+MAX_RAMP_KEYS = 8
+MAX_LINE = 300       # characters of a one-line value
+MAX_CODE_LINES = 400
+
+_SKIP_PARMS = {hou.parmTemplateType.Folder, hou.parmTemplateType.FolderSet,
+               hou.parmTemplateType.Button, hou.parmTemplateType.Label,
+               hou.parmTemplateType.Separator}
+
+_FLAGS = (('isDisplayFlagSet', 'display'), ('isRenderFlagSet', 'render'),
+          ('isBypassed', 'bypass'), ('isTemplateFlagSet', 'template'),
+          ('isHardLocked', 'locked'), ('isSoftLocked', 'soft locked'),
+          ('isUnloadFlagSet', 'unload'))
+
+
+def node_info(path):
+    node = hou.node(path)
+    if not node:
+        return 404, f'Node not found: {path}'
+
+    kind = node.type()
+    lines = [node.path(), f'type:      {kind.name()} ({kind.category().name()}, "{kind.description()}")']
+    definition = kind.definition()
+    if definition and not definition.libraryFilePath().startswith(hou.getenv('HFS', '')):
+        lines.append(f'asset:     {definition.libraryFilePath()}')
+
+    for c in node.inputConnections():
+        source = c.inputNode()
+        name = source.path() if source else f'input {c.subnetIndirectInput().number() + 1} of the parent'
+        port = f' (output {c.outputIndex()})' if c.outputIndex() else ''
+        lines.append(f'input {c.inputIndex()}:   {name}{port}')
+    outputs = [c.outputNode().path() for c in node.outputConnections() if c.outputNode()]
+    if outputs:
+        lines.append(f'outputs:   {_limited(outputs, 20)}')
+    if node.children():
+        lines.append(f'children:  {len(node.children())}')
+
+    flags = [label for method, label in _FLAGS if _flag(node, method)]
+    lines.append(f'flags:     {", ".join(flags) or "(none)"}')
+    if node.comment():
+        lines.append('comment:   ' + node.comment().strip().replace('\n', '\n           '))
+    for title, messages in (('ERROR', node.errors()), ('WARN', node.warnings())):
+        lines += [f'{title}:'.ljust(11) + m.strip().replace('\n', '\n           ') for m in messages]
+
+    parms, hidden = _changed_parms(node)
+    lines.append('')
+    lines.append(f'parameters changed from default (frame {hou.frame():g}):' if parms
+                 else 'all parameters at default')
+    lines += parms
+    if hidden:
+        lines.append(f'  ({hidden} hidden parameters also changed)')
+    return 200, '\n'.join(lines)
+
+
+def _flag(node, method):
+    try:
+        return getattr(node, method)()
+    except (AttributeError, hou.Error):  # not every node type has every flag
+        return False
+
+
+def _limited(items, count):
+    more = f' ... ({len(items)} in total)' if len(items) > count else ''
+    return ', '.join(items[:count]) + more
+
+
+def _is_changed(parm):
+    # also compare expressions: one that gives the default value is still a change
+    return not parm.isAtDefault(compare_temporary_defaults=False, compare_expressions=True)
+
+
+def _changed_parms(node):
+    lines = []
+    hidden = 0
+    for pt in node.parmTuples():
+        template = pt.parmTemplate()
+        if template.type() in _SKIP_PARMS or _in_ramp(pt):
+            continue
+        is_ramp = template.type() == hou.parmTemplateType.Ramp
+        watched = list(pt) + (list(pt[0].multiParmInstances()) if is_ramp else [])
+        if not any(_is_changed(p) for p in watched):
+            continue
+        if template.isHidden():
+            hidden += 1
+        elif is_ramp:
+            lines.append(f'  {pt.name()} = {_ramp(pt[0])}')
+        elif len(pt) > 1 and not any(p.keyframes() for p in pt):
+            locked = ' (locked)' if any(p.isLocked() for p in pt) else ''
+            lines.append(f'  {pt.name()} = ({", ".join(_value(p) for p in pt)}){locked}')
+        else:
+            for p in pt:
+                if _is_changed(p):
+                    locked = ' (locked)' if p.isLocked() else ''
+                    lines.append(f'  {p.name()} {_parm(p)}{locked}')
+    return lines, hidden
+
+
+def _in_ramp(pt):
+    if not pt.isMultiParmInstance():
+        return False
+    parent = pt.parentMultiParm()
+    return parent is not None and parent.parmTemplate().type() == hou.parmTemplateType.Ramp
+
+
+def _parm(p):
+    keys = p.keyframes()
+    if not keys:
+        return f'= {_value(p)}'.replace('= \n', '=\n', 1)
+    if len(keys) == 1 and keys[0].isExpressionSet() and not _is_curve(keys[0].expression()):
+        return f'= {_block(keys[0].expression())}  [{_language(p)}, now {_evaluated(p)}]'
+    shown = [_key(k) for k in keys]
+    return f'keyframes: {_limited(shown, MAX_KEYS)}  [now {_evaluated(p)}]'
+
+
+def _is_curve(expression):
+    """True for bezier(), linear() and so on: plain animation between keys."""
+    return expression.endswith('()') and expression[:-2] in (
+        'bezier', 'linear', 'constant', 'cubic', 'ease', 'easein', 'easeout', 'spline',
+        'qlinear', 'quintic', 'match', 'matchin', 'matchout', 'vmatch', 'vmatchin', 'vmatchout')
+
+
+def _key(k):
+    text = f'{k.frame():g}:'
+    if isinstance(k, hou.Keyframe) and k.isValueSet():
+        text += f' {k.value():.6g}'
+    if k.isExpressionSet() and k.expression() != 'bezier()':
+        text += f' {_short(k.expression())}'
+    return text
+
+
+def _language(p):
+    return 'python' if p.expressionLanguage() == hou.exprLanguage.Python else 'hscript'
+
+
+def _evaluated(p):
+    try:
+        value = p.eval()
+    except hou.Error as e:
+        return f'error: {_short(str(e))}'
+    return f'{value:.6g}' if isinstance(value, float) else _short(str(value))
+
+
+def _value(p):
+    kind = p.parmTemplate().type()
+    if kind == hou.parmTemplateType.Data:
+        return '(data)'
+    if kind == hou.parmTemplateType.Float:
+        return f'{p.eval():.6g}'
+    if kind != hou.parmTemplateType.String:
+        return p.rawValue()
+    raw = p.rawValue()
+    if '\n' in raw.strip():
+        return _block(raw)
+    text = f'"{raw}"' if len(raw) <= MAX_LINE else f'"{raw[:MAX_LINE]}" ... ({len(raw)} characters)'
+    if ('$' in raw or '`' in raw) and _evaluated(p) != _short(raw):
+        text += f'  [now {_evaluated(p)}]'
+    return text
+
+
+def _block(text):
+    """Code with several lines goes below its name, indented."""
+    rows = text.strip('\n').splitlines()
+    if len(rows) < 2:
+        return text.strip()
+    more = [f'    ... ({len(rows)} lines in total)'] if len(rows) > MAX_CODE_LINES else []
+    return '\n' + '\n'.join(['    ' + r for r in rows[:MAX_CODE_LINES]] + more)
+
+
+def _ramp(p):
+    ramp = p.evalAsRamp()
+    points = []
+    for key, value in zip(ramp.keys(), ramp.values()):
+        value = f'({", ".join(f"{v:.3g}" for v in value)})' if ramp.isColor() else f'{value:.3g}'
+        points.append(f'{key:.3g}: {value}')
+    return f'ramp {_limited(points, MAX_RAMP_KEYS)}'
+
+
+def _save_on_background(picture, output, scheme):
+    """Houdini leaves the viewport background transparent, which image viewers
+    show as white. Put a solid color behind it, close to the viewport's own."""
+    from hutil.Qt import QtGui
+    color = {'Light': '#c8d2dc', 'Grey': '#808080', 'DarkGrey': '#303030'}.get(scheme.name(), '#000000')
+    image = QtGui.QImage(picture)
+    solid = QtGui.QImage(image.size(), QtGui.QImage.Format_RGB32)
+    solid.fill(QtGui.QColor(color))
+    painter = QtGui.QPainter(solid)
+    painter.drawImage(0, 0, image)
+    painter.end()
+    return solid.save(output)
+
+
+def _settle(viewer):
+    """Karma draws in the background. The first picture after it started
+    would show the view from before the camera change, so give it a moment."""
+    if not viewer.isViewingSceneGraph() or viewer.currentHydraRenderer().startswith('Houdini'):
+        return
+    viewer.restartRenderer()
+    end = time.time() + 1.5
+    hou.ui.waitUntil(lambda: time.time() > end)
+
+
+def look(frame=None, camera=None, output=None):
+    """Save a picture of the viewport the user sees, then put everything back."""
+    if not _has_ui:
+        return 400, 'look needs the Houdini app, this is hython without a viewport'
+    viewers = [p for p in hou.ui.paneTabs()
+               if p.type() == hou.paneTabType.SceneViewer and p.isCurrentTab()]
+    if not viewers:
+        return 404, 'No visible viewport. Is the Scene View tab behind another tab?'
+    viewer = viewers[0]
+    view = viewer.curViewport()
+
+    if not output:
+        output = os.path.join(tempfile.gettempdir(), time.strftime('hctl_look_%Y%m%d_%H%M%S.png'))
+    if not os.path.splitext(output)[1]:
+        output += '.png'
+    if os.path.splitext(output)[1].lower() not in ('.png', '.jpg', '.jpeg'):
+        return 400, 'The picture must be a .png or .jpg file'
+    if not os.path.isdir(os.path.dirname(output)):
+        return 400, f'Folder not found: {os.path.dirname(output)}'
+
+    old_frame = hou.frame()
+    try:
+        frame = old_frame if frame is None else float(frame)
+    except ValueError:
+        return 400, f'Not a frame number: {frame}'
+
+    if camera:
+        if viewer.isViewingSceneGraph():
+            stage = viewer.stage()
+            if not (camera.startswith('/') and stage and stage.GetPrimAtPath(camera)):
+                return 404, f'Camera not found on the stage: {camera}'
+            new_camera = camera
+        else:
+            new_camera = hou.node(camera)
+            if not isinstance(new_camera, hou.ObjNode):
+                return 404, f'Camera object not found: {camera}'
+
+    # write to a simple path of our own, then save it from there: Houdini expands $ in
+    # names, and a leftover file must not look like a new picture
+    folder = tempfile.mkdtemp(prefix='hctl_')
+    picture = os.path.join(folder, 'look.png')
+    settings = viewer.flipbookSettings().stash()
+    settings.output(picture)
+    settings.outputToMPlay(False)
+    settings.frameRange((frame, frame))
+    settings.useResolution(False)
+    settings.outputZoom(100)
+    settings.useSheetSize(False)
+    settings.cropOutMaskOverlay(False)
+    settings.renderAllViewports(False)
+    settings.beautyPassOnly(False)
+    settings.initializeSimulations(False)
+    settings.leaveFrameAtEnd(False)
+    settings.setUseFrameTimeLimit(True)  # Karma in the viewport: do not wait for the last sample
+    settings.setFrameTimeLimit(15)
+
+    old_camera = view.cameraPath()
+    old_lock = view.isCameraLockedToView()
+    old_view = view.defaultCamera().stash()
+    old_type = view.type()
+    try:
+        with hou.undos.disabler():
+            try:
+                if frame != old_frame:
+                    hou.setFrame(frame)
+                if camera:
+                    # unlock first, or moving the view would move the user's camera
+                    view.lockCameraToView(False)
+                    view.setCamera(new_camera)
+                used_camera = view.cameraPath()
+                if camera or frame != old_frame:
+                    _settle(viewer)
+                viewer.flipbook(view, settings)
+            finally:
+                if camera:
+                    if view.type() != old_type:
+                        view.changeType(old_type)
+                    if old_camera:
+                        view.setCamera(old_camera if viewer.isViewingSceneGraph() else hou.node(old_camera))
+                    else:
+                        view.useDefaultCamera()
+                        view.setDefaultCamera(old_view)
+                    view.lockCameraToView(old_lock)
+                if hou.frame() != old_frame:
+                    hou.setFrame(old_frame)
+        if not os.path.isfile(picture):
+            return 500, 'Houdini did not write a picture'
+        if not _save_on_background(picture, output, view.settings().colorScheme()):
+            return 500, f'Could not write {output}'
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+    lines = [output,
+             f'viewport:  {viewer.pwd().path()} ({viewer.name()}, {view.name()})',
+             f'camera:    {used_camera or "(free view)"}',
+             f'frame:     {frame:g}']
+    if len(viewers) > 1:
+        lines.append(f'note:      {len(viewers)} viewports are visible, this is the first')
+    return 200, '\n'.join(lines)
+
+
+# --- server ---
+
+_server = None
+_has_ui = False
 
 
 def start(port=9876, headless=False):
-    """Start the server once per session.
+    """Start the server once per session. Call it from the main thread.
 
     Background hython sessions are skipped, so they cannot take the port from
     the open Houdini. Use headless=True or HOUDINI_RPC_HEADLESS=1 to allow it.
     """
+    global _server, _has_ui
     if not (headless or hou.isUIAvailable() or os.environ.get('HOUDINI_RPC_HEADLESS') == '1'):
         return
-    info = getattr(hou.session, 'rpc_server', None)
-    if isinstance(info, dict) and info['thread'].is_alive():
-        print(f"RPC Service already running on port {info['port']}")
+    if _server:
+        print(f'RPC Service already running on port {_server.server_port}')
         return
     try:
-        hou.session.rpc_server = start_thread(port)
+        server = ThreadingHTTPServer(('localhost', port), HoudiniHandler)
     except OSError as e:
         print(f'RPC Service not started, port {port} is not available: {e}')
+        return
+    server.daemon_threads = True
 
+    _has_ui = hou.isUIAvailable()
+    if _has_ui:
+        hou.ui.addEventLoopCallback(_run_next_job)
+    else:
+        threading.Thread(target=_run_jobs_forever, daemon=True).start()
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    _server = server
+    print(f'Houdini RPC started on http://localhost:{port}')
 
-def _stop(server_info):
-    if not isinstance(server_info, dict):
-        return False
-    server = server_info.get('server_holder', {}).get('instance')
-    if server:
-        server.stop()
-        thread = server_info.get('thread')
-        if thread:
-            thread.join(timeout=2.0)
-        print('Houdini RPC stopped')
-        return True
-    return False
 
 def stop():
-    if hasattr(hou.session, 'rpc_server'):
-        server_info = hou.session.rpc_server
-        if _stop(server_info):
-            delattr(hou.session, 'rpc_server')
+    global _server
+    if not _server:
+        print('RPC Service not running')
+        return
+    _server.shutdown()
+    _server.server_close()
+    _server = None
+    if _has_ui:
+        hou.ui.removeEventLoopCallback(_run_next_job)
     else:
-        print("RPC Service not running")
+        _jobs.put(None)
+    print('Houdini RPC stopped')
+
 
 if __name__ == '__main__':
-    start_thread()
+    start()
     print('RPC server running. Keep this Houdini session open.')
